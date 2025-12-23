@@ -269,7 +269,11 @@ static int dual_sim_det_proc_open(struct inode *inode, struct file *file)
 {
 	OPLUS_GPIO_MSG("begin single_open");
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0)
+	return single_open(file, dual_sim_det_show, PDE_DATA(inode));
+#else
 	return single_open(file, dual_sim_det_show, pde_data(inode));
+#endif
 }
 
 static const struct proc_ops dual_sim_det_fops = {
