@@ -37,6 +37,7 @@ static int gadc_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
 	int val;
 	int ret;
 	int maxval;
+	int i = 0;
 
 	ret = iio_read_channel_processed(gti->channel, &val);
 	if (ret < 0) {
@@ -45,7 +46,7 @@ static int gadc_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
 	}
 
 	maxval = val;
-	for (int i = 0; i < 20; i++) {
+	for (i = 0; i < 20; i++) {
 		//udelay(3000);
 		usleep_range(VADC_PA_TIME_MIN_US, VADC_PA_TIME_MAX_US);
 		iio_read_channel_processed(gti->channel, &val);

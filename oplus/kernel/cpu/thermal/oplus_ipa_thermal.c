@@ -506,7 +506,7 @@ static int oplus_ipa_controller(struct oplus_thermal_data *data, int control_tem
 	}
 
 	power_range = pid_controller(data, control_temp, max_allocatable_power);
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0))
+#if 0 // trace_android_vh_thermal_power_cap is not available in all versions
 	trace_android_vh_thermal_power_cap(&power_range);
 #endif
 	divvy_up_power(weighted_req_power, max_power, num_actors,
