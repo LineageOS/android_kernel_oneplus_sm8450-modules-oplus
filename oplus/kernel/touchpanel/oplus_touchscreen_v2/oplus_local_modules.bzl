@@ -85,6 +85,45 @@ def define_oplus_local_modules():
 #        local_defines = ["CONFIG_REMOVE_OPLUS_FUNCTION"],
     )
 
+    define_oplus_ddk_module(
+        name = "oplus_bsp_tp_tcm_S3910",
+        srcs = native.glob([
+            "**/*.h",
+            "Synaptics/Syna_tcm_S3910/synaptics_tcm_S3910.c",
+            "Synaptics/Syna_tcm_S3910/synaptics_tcm_device_S3910.c",
+        ]),
+        ko_deps = [
+            "//vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2:oplus_bsp_tp_custom",
+            "//vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2:oplus_bsp_tp_common",
+            "//vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2:oplus_bsp_tp_syna_common",
+        ],
+        includes = ["."],
+        copts = copts,
+#        local_defines = ["CONFIG_REMOVE_OPLUS_FUNCTION"],
+        conditional_defines = {
+            "mtk":  ["CONFIG_TOUCHPANEL_MTK_PLATFORM","CONFIG_TOUCHPANEL_MULTI_NOFLASH"],
+        },
+    )
+
+    define_oplus_ddk_module(
+        name = "oplus_bsp_tp_tcm_oncell",
+        srcs = native.glob([
+            "**/*.h",
+            "Synaptics/Syna_tcm_oncell/synaptics_tcm_oncell.c",
+            "Synaptics/Syna_tcm_oncell/synaptics_tcm_device.c",
+        ]),
+        ko_deps = [
+            "//vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2:oplus_bsp_tp_custom",
+            "//vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2:oplus_bsp_tp_common",
+            "//vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2:oplus_bsp_tp_syna_common",
+        ],
+        includes = ["."],
+        copts = copts,
+#        local_defines = ["CONFIG_REMOVE_OPLUS_FUNCTION"],
+        conditional_defines = {
+            "mtk":  ["CONFIG_TOUCHPANEL_MTK_PLATFORM","CONFIG_TOUCHPANEL_MULTI_NOFLASH"],
+        },
+    )
 
     define_oplus_ddk_module(
         name = "oplus_bsp_tp_custom",
@@ -138,6 +177,8 @@ def define_oplus_local_modules():
         name = "oplus_bsp_tp",
         module_list = [
             "oplus_bsp_tp_syna_common",
+            "oplus_bsp_tp_tcm_S3910",
+            "oplus_bsp_tp_tcm_oncell",
             "oplus_bsp_tp_custom",
             "oplus_bsp_tp_common",
         ],
