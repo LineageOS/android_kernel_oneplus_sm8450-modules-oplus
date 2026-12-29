@@ -5,6 +5,7 @@
 
 #include <linux/export.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/err.h>
 #include <linux/of.h>
 #include <linux/sys_soc.h>
@@ -19,11 +20,10 @@
 #include <linux/workqueue.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
-#include <soc/qcom/subsystem_restart.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
 #include <linux/platform_device.h>
-#include <linux/module.h>
 #include <linux/of_gpio.h>
 #include <linux/kobject.h>
 #include <linux/pm_wakeup.h>
@@ -61,16 +61,17 @@ struct rf_cable_data {
         unsigned int        rf_cable_sts;
         unsigned char        rf_cable_gpio_sts[MAX_CABLE_STS];
     };
-    int             rf_cable_support_num;
+    u32             rf_cable_support_num;
     int             pds_irq[MAX_CABLE_STS];
     int             pds_gpio[MAX_CABLE_STS];
     union {
         unsigned int        rf_pds_sts;
         unsigned char        rf_pds_gpio_sts[MAX_CABLE_STS];
     };
-    int             rf_pds_support_num;
+    u32             rf_pds_support_num;
     struct             device *dev;
-    //struct             wakeup_source cable_ws;
+    struct proc_dir_entry *proc_dir;
+    struct mutex status_lock;
     struct             pinctrl *gpio_pinctrl;
     struct             pinctrl_state *rf_cable_active;
     struct             pinctrl_state *rf_pds_active;
@@ -103,6 +104,7 @@ static ssize_t cable_read_proc(struct file *file, char __user *buf, size_t count
         return -EFAULT;
     }
 
+    mutex_lock(&rf_data->status_lock);
     for (i = 0; i < MAX_CABLE_STS; i++) {
         if (gpio_is_valid(rf_data->cable_gpio[i])) {
             rf_data->rf_cable_gpio_sts[i] = gpio_get_value(rf_data->cable_gpio[i]);
@@ -118,17 +120,9 @@ static ssize_t cable_read_proc(struct file *file, char __user *buf, size_t count
                    rf_data->the_rf_format->rf_cable_gpio_sts[1],
                    rf_data->the_rf_format->rf_cable_gpio_sts[2],
                    rf_data->the_rf_format->rf_cable_gpio_sts[3]);
+    mutex_unlock(&rf_data->status_lock);
 
-    if (len > *off) {
-        len -= *off;
-    } else {
-        len = 0;
-    }
-    if (copy_to_user(buf, page, (len < count ? len : count))) {
-        return -EFAULT;
-    }
-    *off += len < count ? len : count;
-    return (len < count ? len : count);
+    return simple_read_from_buffer(buf, count, off, page, len);
 }
 
 static ssize_t pds_read_proc(struct file *file, char __user *buf, size_t count, loff_t *off)
@@ -142,6 +136,7 @@ static ssize_t pds_read_proc(struct file *file, char __user *buf, size_t count, 
         return -EFAULT;
     }
 
+    mutex_lock(&rf_data->status_lock);
     for (i = 0; i < MAX_CABLE_STS; i++) {
         if (gpio_is_valid(rf_data->pds_gpio[i])) {
             rf_data->rf_pds_gpio_sts[i] = gpio_get_value(rf_data->pds_gpio[i]);
@@ -159,25 +154,16 @@ static ssize_t pds_read_proc(struct file *file, char __user *buf, size_t count, 
                    rf_data->the_rf_format->rf_pds_gpio_sts[1],
                    rf_data->the_rf_format->rf_pds_gpio_sts[2],
                    rf_data->the_rf_format->rf_pds_gpio_sts[3]);
-    if (len > *off) {
-        len -= *off;
-    } else {
-        len = 0;
-    }
-
-    if (copy_to_user(buf, page, (len < count ? len : count))) {
-        return -EFAULT;
-    }
-    *off += len < count ? len : count;
-    return (len < count ? len : count);
+    mutex_unlock(&rf_data->status_lock);
+    return simple_read_from_buffer(buf, count, off, page, len);
 }
 
-struct file_operations cable_proc_fops_cable = {
-    .read = cable_read_proc,
+static const struct proc_ops cable_proc_fops_cable = {
+    .proc_read = cable_read_proc,
 };
 
-struct file_operations cable_proc_fops_pds = {
-    .read = pds_read_proc,
+static const struct proc_ops cable_proc_fops_pds = {
+    .proc_read = pds_read_proc,
 };
 
 //=====================================
@@ -187,13 +173,12 @@ static irqreturn_t cable_interrupt(int irq, void *_dev)
     struct rf_cable_data *rf_data =  (struct rf_cable_data *)_dev;
     int i;
 
-    pr_err("%s enter\n", __func__);
     if (!rf_data || !rf_data->the_rf_format) {
         pr_err("%s the_rf_data null\n", __func__);
         return IRQ_HANDLED;
     }
-    //__pm_stay_awake(&rf_data->cable_ws);
     usleep_range(10000, 20000);
+    mutex_lock(&rf_data->status_lock);
     for (i = 0; i < MAX_CABLE_STS; i++) {
         if (gpio_is_valid(rf_data->cable_gpio[i])) {
             rf_data->rf_cable_gpio_sts[i] = gpio_get_value(rf_data->cable_gpio[i]);
@@ -215,8 +200,7 @@ static irqreturn_t cable_interrupt(int irq, void *_dev)
         rf_data->the_rf_format->rf_pds_sts = rf_data->rf_pds_sts;
     }
 
-    //__pm_relax(&rf_data->cable_ws);
-
+    mutex_unlock(&rf_data->status_lock);
     return IRQ_HANDLED;
 }
 
@@ -270,6 +254,8 @@ static int rf_cable_gpio_pinctrl_init
         snprintf(gpio_str, MAX_STR_SIZE, "rf,cable%d-gpio", i);
         if (i < rf_data->rf_cable_support_num) {
             rf_data->cable_gpio[i] = of_get_named_gpio(np, gpio_str, 0);
+            if (rf_data->cable_gpio[i] < 0)
+                return rf_data->cable_gpio[i];
         } else {
             rf_data->cable_gpio[i] = INVALID_GPIO;
         }
@@ -277,6 +263,8 @@ static int rf_cable_gpio_pinctrl_init
         snprintf(gpio_str, MAX_STR_SIZE, "rf,pds%d-gpio", i);
         if (i < rf_data->rf_pds_support_num) {
             rf_data->pds_gpio[i] = of_get_named_gpio(np, gpio_str, 0);
+            if (rf_data->pds_gpio[i] < 0)
+                return rf_data->pds_gpio[i];
         } else {
             rf_data->pds_gpio[i] = INVALID_GPIO;
         }
@@ -284,11 +272,8 @@ static int rf_cable_gpio_pinctrl_init
 
     rf_data->gpio_pinctrl = devm_pinctrl_get(&(pdev->dev));
 
-    if (IS_ERR_OR_NULL(rf_data->gpio_pinctrl)) {
-        retval = PTR_ERR(rf_data->gpio_pinctrl);
-        pr_err("%s get gpio_pinctrl fail, retval:%d\n", __func__, retval);
-        goto err_pinctrl_get;
-    }
+    if (IS_ERR(rf_data->gpio_pinctrl))
+        return PTR_ERR(rf_data->gpio_pinctrl);
 
     rf_data->rf_cable_active = pinctrl_lookup_state(rf_data->gpio_pinctrl, "rf_cable_active");
     rf_data->rf_pds_active = pinctrl_lookup_state(rf_data->gpio_pinctrl, "rf_pds_active");
@@ -312,12 +297,15 @@ static int rf_cable_gpio_pinctrl_init
     mdelay(5);
     for (i = 0; i < MAX_CABLE_STS; i++) {
         if (gpio_is_valid(rf_data->cable_gpio[i])) {
-            gpio_direction_input(rf_data->cable_gpio[i]);
+            retval = devm_gpio_request_one(&pdev->dev, rf_data->cable_gpio[i],
+                                           GPIOF_IN, "rf_cable");
+            if (retval)
+                return retval;
             rf_data->cable_irq[i] = gpio_to_irq(rf_data->cable_gpio[i]);
             if (rf_data->cable_irq[i] < 0) {
                 pr_err("Unable to get irq number for GPIO %d, error %d\n",
                        rf_data->cable_gpio[i], rf_data->cable_irq[i]);
-                goto err_pinctrl_lookup;
+                return rf_data->cable_irq[i];
             }
             rf_data->rf_cable_gpio_sts[i] = gpio_get_value(rf_data->cable_gpio[i]);
         } else {
@@ -327,12 +315,15 @@ static int rf_cable_gpio_pinctrl_init
 
     for (i = 0; i < MAX_CABLE_STS; i++) {
         if (gpio_is_valid(rf_data->pds_gpio[i])) {
-            gpio_direction_input(rf_data->pds_gpio[i]);
+            retval = devm_gpio_request_one(&pdev->dev, rf_data->pds_gpio[i],
+                                           GPIOF_IN, "rf_pds");
+            if (retval)
+                return retval;
             rf_data->pds_irq[i] = gpio_to_irq(rf_data->pds_gpio[i]);
             if (rf_data->pds_irq[i] < 0) {
                 pr_err("Unable to get irq number for GPIO %d, error %d\n",
                        rf_data->pds_gpio[i], rf_data->pds_irq[i]);
-                goto err_pinctrl_lookup;
+                return rf_data->pds_irq[i];
             }
             rf_data->rf_pds_gpio_sts[i] = gpio_get_value(rf_data->pds_gpio[i]);
         } else {
@@ -348,10 +339,7 @@ static int rf_cable_gpio_pinctrl_init
     return 0;
 
 err_pinctrl_lookup:
-    devm_pinctrl_put(rf_data->gpio_pinctrl);
-err_pinctrl_get:
-    rf_data->gpio_pinctrl = NULL;
-    return -1;
+    return retval;
 }
 
 
@@ -363,16 +351,12 @@ static int op_rf_cable_probe(struct platform_device *pdev)
     struct device_node *np = dev->of_node;
     struct rf_cable_data *rf_data = NULL;
     unsigned int len = (sizeof(struct rf_info_type) + 3) & (~0x3);
-    struct proc_dir_entry *oplus_rf = NULL;
     int i;
-
-    pr_err("%s enter!\n", __func__);
 
     rf_data = devm_kzalloc(dev, sizeof(struct rf_cable_data), GFP_KERNEL);
     if (!rf_data) {
         pr_err("%s: failed to allocate memory.\n", __func__);
-        rc = -ENOMEM;
-        goto exit_nomem;
+        return -ENOMEM;
     }
 
     rc = of_property_read_u32(np, "rf_cable_support_num", &rf_data->rf_cable_support_num);
@@ -389,7 +373,6 @@ static int op_rf_cable_probe(struct platform_device *pdev)
     rc = of_property_read_u32(np, "rf_pds__support_num", &rf_data->rf_pds_support_num);
     if (rc < 0) {
         rf_data->rf_pds_support_num = 0;
-        pr_err("%s: get rf_pds__support_num error.\n", __func__);
     } else {
         if (rf_data->rf_pds_support_num > MAX_CABLE_STS) {
             rf_data->rf_pds_support_num = MAX_CABLE_STS;
@@ -400,16 +383,14 @@ static int op_rf_cable_probe(struct platform_device *pdev)
     ret = qcom_smem_alloc(SMEM_APPS, SMEM_DRAM_TYPE, len);
     if (ret < 0 && ret != -EEXIST) {
         pr_err("%s smem_alloc fail.\n", __func__);
-        rc = -EFAULT;
-        goto exit_efault;
+        return ret;
     }
 
     rf_data->the_rf_format = (struct rf_info_type *)qcom_smem_get(SMEM_APPS, SMEM_DRAM_TYPE, &smem_size);
-    if (IS_ERR(rf_data->the_rf_format) || NULL == rf_data->the_rf_format) {
-        pr_err("%s smem_get fail.\n", __func__);
-        rc = -EFAULT;
-        goto exit_efault;
-    }
+    if (IS_ERR(rf_data->the_rf_format))
+        return PTR_ERR(rf_data->the_rf_format);
+    if (!rf_data->the_rf_format || smem_size < sizeof(*rf_data->the_rf_format))
+        return -EINVAL;
 
     if (get_boot_mode() == MSM_BOOT_MODE__RF || get_boot_mode() == MSM_BOOT_MODE__WLAN) {
         pr_err("%s: rf/wlan mode FOUND! use 1 always.\n", __func__);
@@ -421,35 +402,31 @@ static int op_rf_cable_probe(struct platform_device *pdev)
     }
 
     rf_data->dev = dev;
+    mutex_init(&rf_data->status_lock);
     dev_set_drvdata(dev, rf_data);
-    //wakeup_source_init(&rf_data->cable_ws, "rf_cable_wake_lock");
     rc = rf_cable_gpio_pinctrl_init(pdev, np, rf_data);
-    if (rc) {
-        pr_err("%s gpio_init fail.\n", __func__);
-        goto exit;
-    }
+    if (rc)
+        return dev_err_probe(dev, rc, "RF GPIO setup failed\n");
 
     rc = rf_cable_initial_request_irq(rf_data);
-    if (rc) {
-        pr_err("could not request cable_irq.\n");
-        goto exit;
-    }
+    if (rc)
+        return dev_err_probe(dev, rc, "RF IRQ setup failed\n");
 
-    oplus_rf = proc_mkdir("oplus_rf", NULL);
-    if (!oplus_rf) {
-        pr_err("can't create oplus_rf proc.\n");
-        goto exit;
-    }
+    rf_data->proc_dir = proc_mkdir("oplus_rf", NULL);
+    if (!rf_data->proc_dir)
+        return -ENOMEM;
 
-    if (rf_data->rf_cable_support_num) {
-        proc_create_data("rf_cable", S_IRUGO, oplus_rf, (const struct proc_ops *)&cable_proc_fops_cable, rf_data);
-    }
+    if (rf_data->rf_cable_support_num &&
+        !proc_create_data("rf_cable", 0444, rf_data->proc_dir,
+                          &cable_proc_fops_cable, rf_data))
+        goto err_proc;
 
-    if (rf_data->rf_pds_support_num) {
-        proc_create_data("rf_pds", S_IRUGO, oplus_rf, (const struct proc_ops *)&cable_proc_fops_pds, rf_data);
-    }
+    if (rf_data->rf_pds_support_num &&
+        !proc_create_data("rf_pds", 0444, rf_data->proc_dir,
+                          &cable_proc_fops_pds, rf_data))
+        goto err_proc;
 
-    pr_err("%s: probe ok, rf_cable, SMEM_RF_INFO:%d, sts:%d, "\
+    pr_debug("%s: probe ok, rf_cable, SMEM_RF_INFO:%d, sts:%d, "\
            "[0_gpio:%d, 0_val:%d], "\
            "[1_gpio:%d, 1_val:%d], "\
            "[2_gpio:%d, 2_val:%d], "\
@@ -464,7 +441,7 @@ static int op_rf_cable_probe(struct platform_device *pdev)
            rf_data->cable_irq[0], rf_data->cable_irq[1],
            rf_data->cable_irq[2], rf_data->cable_irq[3]);
 
-    pr_err("%s: probe ok, rf_pds, SMEM_RF_INFO:%d, sts:%d, "\
+    pr_debug("%s: probe ok, rf_pds, SMEM_RF_INFO:%d, sts:%d, "\
            "[0_gpio:%d, 0_val:%d], "\
            "[1_gpio:%d, 1_val:%d], "\
            "[2_gpio:%d, 2_val:%d], "\
@@ -481,15 +458,9 @@ static int op_rf_cable_probe(struct platform_device *pdev)
 
     return 0;
 
-exit:
-    //wakeup_source_trash(&rf_data->cable_ws);
-
-exit_efault:
-    //kfree(rf_data);
-exit_nomem:
-    pr_err("%s: probe Fail!\n", __func__);
-
-    return rc;
+err_proc:
+    proc_remove(rf_data->proc_dir);
+    return -ENOMEM;
 }
 
 static int op_rf_cable_remove(struct platform_device *pdev)
@@ -497,14 +468,10 @@ static int op_rf_cable_remove(struct platform_device *pdev)
     struct device *dev = &pdev->dev;
     struct rf_cable_data *rf_data = dev_get_drvdata(dev);
 
-    if (rf_data) {
-        pr_err("%s test 1111!\n", __func__);
-        remove_proc_subtree("oplus_rf", NULL);
-        //wakeup_source_trash(&rf_data->cable_ws);
-    }
-    pr_err("%s enter!\n", __func__);
+    if (rf_data)
+        proc_remove(rf_data->proc_dir);
 
-	return 0;
+    return 0;
 }
 
 
@@ -544,4 +511,3 @@ static void __exit op_rf_cable_exit(void)
 MODULE_LICENSE("GPL v2");
 late_initcall(op_rf_cable_init);
 module_exit(op_rf_cable_exit);
-
